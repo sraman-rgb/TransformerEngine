@@ -35,6 +35,7 @@ from ...tensor import NVFP4Quantizer, NVFP4Tensor, NVFP4TensorStorage, Quantizer
 from ...tensor.grouped_tensor import GroupedTensor
 from ...tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
 from ...tensor.storage.grouped_tensor_storage import GroupedTensorStorage
+from ...tensor.utils import make_tensors_optimized_for_gemm
 from ...triton.grouped_dbias_dscales import compute_grouped_dbias, compute_grouped_dbias_dscales
 from ...triton.nvfp4_dglu_amax import nvfp4_amax_from_dglu_amax
 from ...triton.nvfp4_global_scale import nvfp4_global_scale_pair
@@ -66,7 +67,11 @@ from .._common import (
     validate_or_alloc_output,
     view_main_grad_as_grouped_buffer,
 )
-from ..basic.grouped_linear import GRAD_INPUT_BUFFER_KEY, OUTPUT_BUFFER_KEY
+from ..basic.grouped_linear import (
+    GRAD_INPUT_BUFFER_KEY,
+    IS_FIRST_MICROBATCH_KEY,
+    OUTPUT_BUFFER_KEY,
+)
 
 
 @functools.lru_cache(maxsize=None)
@@ -328,6 +333,46 @@ def _quantize_unquantized_weights(
         quantizer.set_usage(rowwise=rowwise, columnwise=columnwise)
         out.append(quantizer(weight))
     return out
+
+
+def _swizzle_scales_and_pack_ptrs_for_discrete_weights(
+    fc_op: GroupedLinear,
+    weights: Sequence[MXFP8Tensor | NVFP4TensorStorage],
+    *,
+    columnwise: bool,
+    swizzle_type: str,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, Any]:
+    """Get device arrays with the data and GEMM-swizzled scale pointers of discrete weights.
+
+    Return the data pointers, the scale pointers, and the swizzled scales. The caller must
+    keep the swizzled scales alive until the GEMM that reads them is launched. Scales that
+    are already swizzled for GEMM are not swizzled again. For such weights, the pointer
+    arrays are cached on ``fc_op`` until a buffer is reallocated. This avoids a per-call
+    upload and keeps the addresses stable for CUDA graphs.
+    """
+    if not all(weight._with_gemm_swizzled_scales for weight in weights):
+        if any(weight._with_gemm_swizzled_scales for weight in weights):
+            weights = make_tensors_optimized_for_gemm(list(weights))
+        else:
+            return tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                [w._columnwise_data if columnwise else w._rowwise_data for w in weights],
+                [w._columnwise_scale_inv if columnwise else w._rowwise_scale_inv for w in weights],
+                swizzle_type,
+                device,
+            )
+
+    data = [w._columnwise_data if columnwise else w._rowwise_data for w in weights]
+    scales = [w._columnwise_scale_inv if columnwise else w._rowwise_scale_inv for w in weights]
+    key = (device, columnwise, tuple(tensor.data_ptr() for tensor in data + scales))
+    cache = fc_op.__dict__.setdefault("_swizzled_weight_ptrs_cache", {})
+    cached = cache.get(columnwise)
+    if cached is None or cached[0] != key:
+        cached = (key, tex.copy_data_ptrs_to_device(data + scales, device))
+        cache[columnwise] = cached
+    device_ptrs = cached[1]
+    num_weights = len(weights)
+    return device_ptrs[:num_weights], device_ptrs[num_weights:], scales
 
 
 def _nvfp4_amax(
@@ -1645,6 +1690,16 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     fc2_weights, fc2_weight_quantizers, rowwise=True, columnwise=input_requires_grad
                 )
 
+        # Reuse the GEMM-swizzled scales of primary quantized weights between microbatches
+        grouped_fc1_weight = fc1_op._get_cached_weights_for_gemm(
+            grouped_fc1_weight,
+            is_first_microbatch=basic_op_kwargs[0].get(IS_FIRST_MICROBATCH_KEY),
+        )
+        grouped_fc2_weight = fc2_op._get_cached_weights_for_gemm(
+            grouped_fc2_weight,
+            is_first_microbatch=basic_op_kwargs[-1].get(IS_FIRST_MICROBATCH_KEY),
+        )
+
         # Some wrapper-copy paths may drop grouped storage metadata; enforce defaults.
         if isinstance(grouped_fc1_weight, GroupedTensor) and not hasattr(
             grouped_fc1_weight, "_with_gemm_swizzled_scales"
@@ -1992,11 +2047,12 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             else:
                 # Discrete-weight kernel: per-expert data/scale pointers
                 fc1_b_ptrs, fc1_sfb_ptrs, _fc1_sfb_buffer = (
-                    tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
-                        [w._rowwise_data for w in grouped_fc1_weight],
-                        [w._rowwise_scale_inv for w in grouped_fc1_weight],
-                        "nvfp4" if use_nvfp4 else "mxfp8_rowwise",
-                        device,
+                    _swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                        fc1_op,
+                        grouped_fc1_weight,
+                        columnwise=False,
+                        swizzle_type="nvfp4" if use_nvfp4 else "mxfp8_rowwise",
+                        device=device,
                     )
                 )
                 fc1_activation_kwargs["b_ptrs"] = fc1_b_ptrs
@@ -2244,11 +2300,12 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
             }
 
             fc2_b_ptrs, fc2_sfb_ptrs, _fc2_sfb_buffer = (
-                tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
-                    [w._rowwise_data for w in grouped_fc2_weight],
-                    [w._rowwise_scale_inv for w in grouped_fc2_weight],
-                    "nvfp4",
-                    device,
+                _swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                    fc2_op,
+                    grouped_fc2_weight,
+                    columnwise=False,
+                    swizzle_type="nvfp4",
+                    device=device,
                 )
             )
             fc2_quant_kwargs["b_ptrs"] = fc2_b_ptrs
@@ -2324,11 +2381,12 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_quant_kwargs["sfb_tensor"] = fc2_w_scales
             else:
                 fc2_b_ptrs, fc2_sfb_ptrs, _fc2_sfb_buffer = (
-                    tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
-                        [w._rowwise_data for w in grouped_fc2_weight],
-                        [w._rowwise_scale_inv for w in grouped_fc2_weight],
-                        "mxfp8_rowwise",
-                        device,
+                    _swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                        fc2_op,
+                        grouped_fc2_weight,
+                        columnwise=False,
+                        swizzle_type="mxfp8_rowwise",
+                        device=device,
                     )
                 )
                 fc2_quant_kwargs["b_ptrs"] = fc2_b_ptrs
@@ -2859,11 +2917,12 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 fc2_dactivation_kwargs["sfb_tensor"] = fc2_w_scales
             else:
                 fc2_b_ptrs, fc2_sfb_ptrs, _fc2_sfb_buffer = (
-                    tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
-                        [w._columnwise_data for w in grouped_fc2_weight],
-                        [w._columnwise_scale_inv for w in grouped_fc2_weight],
-                        "nvfp4" if use_nvfp4 else "mxfp8_columnwise",
-                        device,
+                    _swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                        fc2_op,
+                        grouped_fc2_weight,
+                        columnwise=True,
+                        swizzle_type="nvfp4" if use_nvfp4 else "mxfp8_columnwise",
+                        device=device,
                     )
                 )
                 fc2_dactivation_kwargs["b_ptrs"] = fc2_b_ptrs
@@ -3179,11 +3238,12 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                 }
 
                 fc1_b_ptrs, fc1_sfb_ptrs, _fc1_sfb_buffer = (
-                    tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
-                        [w._columnwise_data for w in grouped_fc1_weight],
-                        [w._columnwise_scale_inv for w in grouped_fc1_weight],
-                        "nvfp4",
-                        device,
+                    _swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                        fc1_op,
+                        grouped_fc1_weight,
+                        columnwise=True,
+                        swizzle_type="nvfp4",
+                        device=device,
                     )
                 )
                 fc1_dgrad_kwargs["b_ptrs"] = fc1_b_ptrs
@@ -3254,11 +3314,12 @@ class _GroupedMLP_CuTeGEMMBase(FusedOperation):
                     fc1_dgrad_kwargs["sfb_tensor"] = fc1_w_scales
                 else:
                     fc1_b_ptrs, fc1_sfb_ptrs, _fc1_sfb_buffer = (
-                        tex.grouped_mlp_experimental.swizzle_scales_and_pack_ptrs_for_discrete_weights(
-                            [w._columnwise_data for w in grouped_fc1_weight],
-                            [w._columnwise_scale_inv for w in grouped_fc1_weight],
-                            "nvfp4" if use_nvfp4 else "mxfp8_columnwise",
-                            device,
+                        _swizzle_scales_and_pack_ptrs_for_discrete_weights(
+                            fc1_op,
+                            grouped_fc1_weight,
+                            columnwise=True,
+                            swizzle_type="nvfp4" if use_nvfp4 else "mxfp8_columnwise",
+                            device=device,
                         )
                     )
 

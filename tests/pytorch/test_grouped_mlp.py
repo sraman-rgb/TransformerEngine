@@ -32,6 +32,7 @@ from transformer_engine.pytorch.ops.fused.grouped_mlp import (
 from transformer_engine.pytorch.ops.basic.grouped_linear import (
     OUTPUT_BUFFER_KEY,
     GRAD_INPUT_BUFFER_KEY,
+    IS_FIRST_MICROBATCH_KEY,
     is_op_fuser_grouped_tensor_path_supported,
 )
 from transformer_engine.pytorch import (
@@ -4433,6 +4434,205 @@ class TestGroupedMLPFusedOp:
             err_on = rel_err(grads_on[f"fc1_w{idx}"].float(), ref)
             err_off = rel_err(grads_off[f"fc1_w{idx}"].float(), ref)
             assert err_on <= err_off * 1.05 + 1e-3, (idx, err_on, err_off)
+
+    @pytest.mark.parametrize(
+        "quantization,single_grouped_weight",
+        (("mxfp8", False), ("mxfp8", True), ("nvfp4_rht", False)),
+    )
+    @pytest.mark.parametrize("disable_cudnn_unfused_gemm", (False, True))
+    def test_grouped_mlp_weight_swizzle_cache(
+        self,
+        monkeypatch,
+        quantization: str,
+        single_grouped_weight: bool,
+        disable_cudnn_unfused_gemm: bool,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+        group_size: int = 4,
+        hidden_size: int = 256,
+        split_alignment: int = 256,
+        glu_interleave_size: int = 32,
+        num_microbatches: int = 3,
+    ) -> None:
+        """Cached GEMM-swizzled weight scales give bit-identical results to uncached ones.
+
+        The cache is used when ``is_first_microbatch`` is given in the op kwargs. It is
+        refreshed when ``is_first_microbatch`` is ``True``, so a weight that is updated in
+        place is read correctly only after a call with ``True``.
+        """
+        if quantization == "mxfp8" and not mxfp8_available:
+            pytest.skip(reason_for_no_mxfp8)
+        if quantization in nvfp4_variant_names and not nvfp4_available:
+            pytest.skip(reason_for_no_nvfp4)
+        if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
+            pytest.skip("Fused grouped MLP is not supported on this system")
+        if disable_cudnn_unfused_gemm:
+            monkeypatch.setenv("NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP", "1")
+        else:
+            monkeypatch.delenv("NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP", raising=False)
+        fused_cls = te.ops.fused.GroupedMLP_CuTeGEMMGLU
+        fused_cls.grouped_gemm_quant_kernel.cache_clear()
+        fused_cls.grouped_gemm_wgrad_kernel.cache_clear()
+        grouped_mlp_module._cudnn_unfused_gemm_disabled.cache_clear()
+
+        split_sizes = torch.tensor(
+            [split_alignment * (i + 1) for i in range(group_size)],
+            dtype=torch.int64,
+            device=device,
+        )
+        num_tokens = int(split_sizes.sum())
+        recipe = make_recipe(quantization)
+
+        def uniform(*shape):
+            return torch.empty(shape, device=device, dtype=dtype).uniform_(-0.25, 0.25)
+
+        def make_weights():
+            return (
+                [uniform(2 * hidden_size, hidden_size) for _ in range(group_size)],
+                [uniform(hidden_size, hidden_size) for _ in range(group_size)],
+            )
+
+        def set_weights(module, weights):
+            """Quantize weights into the parameters in place."""
+            with torch.no_grad():
+                for fc, ws in zip((module[0], module[2]), weights):
+                    if single_grouped_weight:
+                        params = fc.weight.quantized_tensors
+                        if params is None:
+                            params = fc.weight.split_into_quantized_tensors()
+                    else:
+                        params = [getattr(fc, f"weight{i}") for i in range(group_size)]
+                    for param, w in zip(params, ws):
+                        param.copy_(w)
+
+        def build(weights) -> te.ops.Sequential:
+            with te.quantized_model_init(enabled=True, recipe=recipe):
+                module = te.ops.Sequential(
+                    te.ops.GroupedLinear(
+                        group_size,
+                        hidden_size,
+                        2 * hidden_size,
+                        bias=False,
+                        device=device,
+                        dtype=dtype,
+                        single_grouped_weight=single_grouped_weight,
+                        split_alignment=split_alignment,
+                    ),
+                    te.ops.ScaledSwiGLU(glu_interleave_size=glu_interleave_size),
+                    te.ops.GroupedLinear(
+                        group_size,
+                        hidden_size,
+                        hidden_size,
+                        bias=False,
+                        device=device,
+                        dtype=dtype,
+                        single_grouped_weight=single_grouped_weight,
+                        split_alignment=split_alignment,
+                    ),
+                )
+            set_weights(module, weights)
+            return module
+
+        inputs = [
+            (
+                uniform(num_tokens, hidden_size),
+                uniform(num_tokens),
+                uniform(num_tokens, hidden_size),
+            )
+            for _ in range(num_microbatches)
+        ]
+
+        def run(module, microbatch, is_first_microbatch=None):
+            x_base, probs_base, dy = inputs[microbatch]
+            x = x_base.detach().clone().requires_grad_(True)
+            probs = probs_base.detach().clone().requires_grad_(True)
+            op_kwargs = None
+            if is_first_microbatch is not None:
+                kwargs = {IS_FIRST_MICROBATCH_KEY: is_first_microbatch}
+                op_kwargs = {module[0]: kwargs, module[2]: kwargs}
+            with te.autocast(enabled=True, recipe=recipe):
+                y = module(x, split_sizes, probs, split_sizes, op_kwargs=op_kwargs)
+            y.backward(dy)
+            return [y.detach(), x.grad, probs.grad]
+
+        def assert_equal(test, ref):
+            for t, r in zip(test, ref):
+                torch.testing.assert_close(t, r, rtol=0, atol=0)
+
+        # Count the scale swizzles of discrete weights in the CuTe DSL kernels
+        pack_calls = []
+        pack_module = tex.grouped_mlp_experimental
+        pack_func = pack_module.swizzle_scales_and_pack_ptrs_for_discrete_weights
+
+        def counting_pack(*args, **kwargs):
+            pack_calls.append(None)
+            return pack_func(*args, **kwargs)
+
+        monkeypatch.setattr(
+            pack_module, "swizzle_scales_and_pack_ptrs_for_discrete_weights", counting_pack
+        )
+
+        weights = make_weights()
+        reference, cached = build(weights), build(weights)
+        for microbatch in range(num_microbatches):
+            ref = run(reference, microbatch)
+            pack_calls.clear()
+            test = run(cached, microbatch, is_first_microbatch=microbatch == 0)
+            assert_equal(test, ref)
+            assert not pack_calls
+        assert isinstance(cached._module_groups[0]._forward_ops[0][0], fused_cls)
+        for fc in (cached[0], cached[2]):
+            assert fc._weight_workspaces
+            assert len(fc._weight_workspaces) == (1 if single_grouped_weight else group_size)
+            for workspace in fc._weight_workspaces.values():
+                assert workspace._with_gemm_swizzled_scales
+        assert not reference[0]._weight_workspaces
+
+        # A CUDA graph replay reads the cached scales
+        static_x, static_probs, static_dy = (t.clone() for t in inputs[1])
+        static_x.requires_grad_(True)
+        static_probs.requires_grad_(True)
+        kwargs = {IS_FIRST_MICROBATCH_KEY: False}
+        op_kwargs = {cached[0]: kwargs, cached[2]: kwargs}
+
+        def graph_step():
+            with te.autocast(enabled=True, recipe=recipe):
+                y = cached(static_x, split_sizes, static_probs, split_sizes, op_kwargs=op_kwargs)
+            dx, dprobs = torch.autograd.grad(y, (static_x, static_probs), static_dy)
+            return [y, dx, dprobs]
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                graph_step()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_out = graph_step()
+        with torch.no_grad():
+            for static, value in zip((static_x, static_probs, static_dy), inputs[2]):
+                static.copy_(value)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert_equal([t.detach() for t in graph_out], run(reference, 2))
+        del graph
+
+        # Update the weights in place. The cache is refreshed only when the caller
+        # passes is_first_microbatch=True.
+        weights = make_weights()
+        set_weights(reference, weights)
+        set_weights(cached, weights)
+        ref = run(reference, 0)
+        stale = run(cached, 0, is_first_microbatch=False)
+        assert not torch.equal(stale[0], ref[0])
+        assert_equal(run(cached, 0, is_first_microbatch=True), ref)
+        assert_equal(run(cached, 1, is_first_microbatch=False), run(reference, 1))
+
+        grouped_mlp_module._cudnn_unfused_gemm_disabled.cache_clear()
+        fused_cls.grouped_gemm_quant_kernel.cache_clear()
+        fused_cls.grouped_gemm_wgrad_kernel.cache_clear()
 
 
 # ---------------------------------------------------------------------------------------------

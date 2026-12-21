@@ -29,8 +29,11 @@ from ...tensor import (
     Float8BlockQuantizer,
     MXFP8Quantizer,
     MXFP8Tensor,
+    NVFP4Quantizer,
+    NVFP4Tensor,
     Quantizer,
 )
+from ...tensor.utils import get_group_quantized_weight_workspace, get_quantized_weight_workspaces
 from ...utils import (
     canonicalize_device,
     canonicalize_dtype,
@@ -68,6 +71,10 @@ from ...triton.grouped_dbias_dscales import (
 # linear (or fused grouped MLP) through Sequential's ``op_kwargs``.
 OUTPUT_BUFFER_KEY = "output"
 GRAD_INPUT_BUFFER_KEY = "grad_input"
+# Key for passing ``is_first_microbatch`` through Sequential's ``op_kwargs``. The fused
+# grouped MLP uses it to cache the GEMM-swizzled scales of primary MXFP8/NVFP4 weights
+# between microbatches, with the semantics of ``GroupedLinear`` module's argument.
+IS_FIRST_MICROBATCH_KEY = "is_first_microbatch"
 
 
 def _default_split_alignment(
@@ -285,6 +292,9 @@ class GroupedLinear(BasicOperation):
 
         self.wgrad_store = WeightGradStore(delay_wgrad_compute)
         self.wgrad_accumulation_and_reduce_hooks: list = []
+
+        # Weights with GEMM-swizzled scales, reused between microbatches
+        self._weight_workspaces: dict[str, Any] = {}
 
         # Weight tensor dimensions
         self.num_groups: int = num_groups
@@ -873,6 +883,10 @@ class GroupedLinear(BasicOperation):
 
     def reset_recipe_state(self, *, recipe: Optional[Recipe]) -> None:
         super().reset_recipe_state(recipe=recipe)
+        # Note: This function may be called in base class constructor,
+        # before the weight cache is created.
+        if getattr(self, "_weight_workspaces", None):
+            self._weight_workspaces.clear()
 
         for group_idx in range(self.num_groups):
             # Input/grad output quantizers use internal tensors
@@ -1073,6 +1087,69 @@ class GroupedLinear(BasicOperation):
         """Whether this op's weights are distributed (materialized per fwd/bwd, not saved)."""
         leader = self.weight if self.single_grouped_weight else self.weight0
         return is_distributed_weight(leader)
+
+    def _get_cached_weights_for_gemm(
+        self,
+        weights: Any,
+        *,
+        is_first_microbatch: Optional[bool],
+    ) -> Any:
+        """Get the weights with GEMM-swizzled scales, reusing them between microbatches.
+
+        ``weights`` is the grouped weight parameter (``single_grouped_weight=True``) or the
+        list of per-group weight parameters. The cache applies only to primary MXFP8 or
+        NVFP4 weights that are not distributed, and only when ``is_first_microbatch`` is
+        not ``None``. The cached scales are refreshed when ``is_first_microbatch`` is
+        ``True``, so the caller must pass ``True`` after the weights are updated in place.
+        In all other cases, ``weights`` is returned unchanged.
+        """
+        if is_first_microbatch is None or self._is_distributed_weight():
+            return weights
+
+        # During CUDA graph capture, a device-side flag controls the refresh
+        skip_update_flag = FP8GlobalStateManager.get_skip_fp8_weight_update_tensor()
+        if skip_update_flag is not None and not FP8GlobalStateManager.fp8_graph_capturing():
+            skip_update_flag = None
+        update_workspace = is_first_microbatch and skip_update_flag is None
+
+        if self.single_grouped_weight:
+            if (
+                weights is not self.weight
+                or not isinstance(weights, GroupedTensor)
+                or not isinstance(weights.quantizer, (MXFP8Quantizer, NVFP4Quantizer))
+                or getattr(weights, "__fsdp_param__", False)
+            ):
+                return weights
+            operand, new_workspace = get_group_quantized_weight_workspace(
+                weights,
+                self._weight_workspaces.get("weight"),
+                update_workspace,
+                skip_update_flag,
+            )
+            if new_workspace is not None:
+                self._weight_workspaces["weight"] = new_workspace
+            return operand
+
+        weights = list(weights)
+        if not all(
+            weight is getattr(self, f"weight{group_idx}")
+            and isinstance(weight, (MXFP8Tensor, NVFP4Tensor))
+            and type(weight) is type(weights[0])
+            and not getattr(weight, "__fsdp_param__", False)
+            for group_idx, weight in enumerate(weights)
+        ):
+            return weights
+        keys = [f"weight{group_idx}" for group_idx in range(len(weights))]
+        operands, new_workspaces = get_quantized_weight_workspaces(
+            weights,
+            [self._weight_workspaces.get(key) for key in keys],
+            update_workspace,
+            skip_update_flag,
+        )
+        for key, workspace in zip(keys, new_workspaces):
+            if workspace is not None:
+                self._weight_workspaces[key] = workspace
+        return operands
 
     def _get_grouped_bias_for_gemm(
         self,
